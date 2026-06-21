@@ -17,6 +17,8 @@
 #include <iomanip>
 #include <map>
 #include <cinttypes>
+#include <stdexcept>
+#include <string>
 
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
@@ -849,7 +851,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
-    llama_batch batch;
+    llama_batch batch = {};
 
     std::vector<common_sampler_ptr> smpls;
 
@@ -878,17 +880,120 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // pre-advancement before process() mirrored the verify batch.
     std::vector<uint16_t> last_n_drafted;
 
+    int32_t n_batch_alloc = 0;
+
+    void release_backend_chains() {
+        auto * ctx_dft = this->params.ctx_dft;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
+            if (backend_chains[seq_id] == nullptr) {
+                continue;
+            }
+            if (ctx_dft) {
+                llama_set_sampler(ctx_dft, seq_id, nullptr);
+            }
+            llama_sampler_free(backend_chains[seq_id]);
+            backend_chains[seq_id] = nullptr;
+        }
+        backend_chains.clear();
+    }
+
+    void release_batch() {
+        if (batch.token != nullptr) {
+            free(batch.token);
+            batch.token = nullptr;
+        }
+        llama_batch_free(batch);
+        batch = llama_batch{};
+        n_batch_alloc = 0;
+    }
+
+    static void validate_batch_alloc(const llama_batch & batch, int32_t n_tokens_alloc, const char * owner) {
+        if (n_tokens_alloc <= 0) {
+            throw std::runtime_error(std::string(owner) + " has invalid batch capacity");
+        }
+        if (batch.token == nullptr || batch.embd == nullptr || batch.pos == nullptr ||
+                batch.n_seq_id == nullptr || batch.seq_id == nullptr || batch.logits == nullptr) {
+            throw std::runtime_error(std::string(owner) + " failed to allocate required MTP batch buffers");
+        }
+        for (int32_t i = 0; i < n_tokens_alloc; ++i) {
+            if (batch.seq_id[i] == nullptr) {
+                throw std::runtime_error(std::string(owner) + " failed to allocate MTP batch seq_id rows");
+            }
+        }
+    }
+
+    void require_batch_capacity(int32_t extra, const char * owner) const {
+        if (extra < 0 || batch.n_tokens > n_batch_alloc - extra) {
+            throw std::runtime_error(std::string(owner) + " exceeded MTP batch capacity");
+        }
+    }
+
+    void add_batch(llama_token id, llama_pos pos, llama_seq_id seq_id, bool logits) {
+        require_batch_capacity(1, "draft-mtp");
+        common_batch_add(batch, id, pos, { seq_id }, logits);
+    }
+
+    bool validate_token_batch(const llama_batch & batch_in) const {
+        if (batch_in.token == nullptr || batch_in.embd != nullptr) {
+            return false;
+        }
+        if (batch_in.pos == nullptr || batch_in.n_seq_id == nullptr ||
+                batch_in.seq_id == nullptr || batch_in.logits == nullptr) {
+            LOG_ERR("%s: invalid input batch: missing token batch buffers\n", __func__);
+            return false;
+        }
+        if (batch_in.n_tokens > n_batch_alloc) {
+            LOG_ERR("%s: input batch n_tokens=%d exceeds MTP batch capacity=%d\n",
+                    __func__, batch_in.n_tokens, n_batch_alloc);
+            return false;
+        }
+        for (int32_t k = 0; k < batch_in.n_tokens; ++k) {
+            if (batch_in.n_seq_id[k] != 1 || batch_in.seq_id[k] == nullptr) {
+                LOG_ERR("%s: MTP requires exactly one sequence id per token\n", __func__);
+                return false;
+            }
+            if (batch_in.seq_id[k][0] < 0 || batch_in.seq_id[k][0] >= (llama_seq_id) n_seq) {
+                LOG_ERR("%s: input batch seq_id=%d is outside configured n_seq=%u\n",
+                        __func__, (int) batch_in.seq_id[k][0], n_seq);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const float * require_nextn(const float * row, const char * owner) const {
+        if (row == nullptr) {
+            throw std::runtime_error(std::string(owner) + " did not produce required MTP hidden states");
+        }
+        return row;
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq)
         , params(params.draft)
     {
+        struct init_guard {
+            common_speculative_impl_draft_mtp * self;
+            bool armed = true;
+
+            ~init_guard() {
+                if (armed) {
+                    self->release_backend_chains();
+                    self->release_batch();
+                }
+            }
+        } guard { this };
+
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
-        GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
+        if (ctx_tgt == nullptr || ctx_dft == nullptr) {
+            throw std::runtime_error("MTP requires ctx_tgt and ctx_dft to be set");
+        }
 
         n_embd = llama_model_n_embd_out(llama_get_model(ctx_dft));
-        GGML_ASSERT(n_embd == llama_model_n_embd(llama_get_model(ctx_tgt)) &&
-                "MTP input row width must match the target h_nextn width");
+        if (n_embd <= 0 || n_embd != llama_model_n_embd(llama_get_model(ctx_tgt))) {
+            throw std::runtime_error("MTP input row width must match the target h_nextn width");
+        }
 
         LOG_INF("%s: adding speculative implementation 'draft-mtp'\n", __func__);
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
@@ -901,10 +1006,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_speculative_get_devices_str(this->params.devices).c_str());
 
         const int32_t n_b = (int32_t) llama_n_batch(ctx_dft);
+        n_batch_alloc = n_b;
         batch = llama_batch_init(/*n_tokens=*/ n_b, /*embd=*/ n_embd, /*n_seq_max=*/ 1);
         // llama_batch_init allocates only one of token/embd; MTP needs both.
         // TODO: fix, how to call without malloc
         batch.token = (llama_token *) malloc(sizeof(llama_token) * n_b);
+        validate_batch_alloc(batch, n_batch_alloc, "draft-mtp");
 
         smpls.resize(n_seq);
         for (auto & s : smpls) {
@@ -913,6 +1020,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             sparams.top_k    = 10;
             sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
+            if (!s) {
+                throw std::runtime_error("Failed to initialize MTP sampler");
+            }
         }
 
         // offload draft sampling to the backend
@@ -945,26 +1055,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_h_rows.assign(n_seq, 0);
 
         last_n_drafted.assign(n_seq, 0);
+        guard.armed = false;
     }
 
     ~common_speculative_impl_draft_mtp() override {
-        auto * ctx_dft = this->params.ctx_dft;
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
-            if (backend_chains[seq_id] == nullptr) {
-                continue;
-            }
-            if (ctx_dft) {
-                llama_set_sampler(ctx_dft, seq_id, nullptr);
-            }
-            llama_sampler_free(backend_chains[seq_id]);
-        }
-        backend_chains.clear();
-
-        if (batch.token != nullptr) {
-            free(batch.token);
-            batch.token = nullptr;
-        }
-        llama_batch_free(batch);
+        release_backend_chains();
+        release_batch();
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -994,6 +1090,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (batch_in.token == nullptr || batch_in.embd != nullptr) {
             return true;
         }
+        if (!validate_token_batch(batch_in)) {
+            return false;
+        }
 
         const int32_t n_tokens = batch_in.n_tokens;
 
@@ -1003,8 +1102,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         for (int k = 0; k < n_tokens; ++k) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                GGML_ASSERT(batch_in.n_seq_id[k] == 1);
-
                 if (batch_in.seq_id[k][0] == seq_id) {
                     i_batch_end[seq_id] = k;
                     if (i_batch_beg[seq_id] < 0) {
@@ -1024,7 +1121,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             common_batch_clear(batch);
 
             for (int k = 0; k < n_tokens; ++k) {
-                common_batch_add(batch, batch_in.token[k], batch_in.pos[k], { batch_in.seq_id[k][0] }, 0);
+                add_batch(batch_in.token[k], batch_in.pos[k], batch_in.seq_id[k][0], false);
             }
 
             // shift the tgt embeddings to the right by one position
@@ -1033,7 +1130,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
             {
-                const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+                const float * h_tgt = require_nextn(llama_get_embeddings_nextn(ctx_tgt), "target context");
                 std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens-1));
             }
 
@@ -1067,7 +1164,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             verify_h[seq_id].resize((size_t) n_rows * n_embd);
 
             for (int32_t i = 0; i < n_rows; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
+                const float * h = require_nextn(
+                        llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i),
+                        "target context");
                 std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
             }
 
@@ -1101,16 +1200,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             drafting[seq_id] = true;
             common_sampler_reset(smpls[seq_id].get());
 
-            common_batch_add(batch, dp.id_last, dp.n_past, { seq_id }, true);
+            add_batch(dp.id_last, dp.n_past, seq_id, true);
 
             h_row = pending_h[seq_id].data();
             std::memcpy(batch.embd + n_embd*(batch.n_tokens - 1), h_row, row_bytes);
         }
 
+        if (n_drafting == 0) {
+            return;
+        }
+
         int ret = llama_decode(ctx_dft, batch);
         if (ret != 0) {
-            LOG_WRN("%s: llama_decode returned %d\n", __func__, ret);
-            return;
+            throw std::runtime_error("MTP draft decode failed with code " + std::to_string(ret));
         }
 
         int i = 0;
@@ -1128,10 +1230,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto * smpl = smpls[seq_id].get();
 
                 common_sampler_sample(smpl, ctx_dft, i_batch, true);
-                h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_batch);
+                h_row = require_nextn(llama_get_embeddings_nextn_ith(ctx_dft, i_batch), "MTP draft context");
                 ++i_batch;
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                if (cur_p == nullptr || cur_p->size <= 0 || cur_p->data == nullptr) {
+                    throw std::runtime_error("MTP sampler produced no candidates");
+                }
 
                 for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
                     LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
@@ -1166,9 +1271,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (is_mem_shared) {
                     // note: with shared memory (e.g. Gemma4 assistants) we use the same position for all draft tokens
                     // ref: https://github.com/huggingface/transformers/blob/effde20942e3f82a1b97449f60b3a48c5ff96145/docs/source/en/model_doc/gemma4_assistant.md?plain=1#L36-L37
-                    common_batch_add(batch, id, dp.n_past, { seq_id }, true);
+                    add_batch(id, dp.n_past, seq_id, true);
                 } else {
-                    common_batch_add(batch, id, dp.n_past + i + 1, { seq_id }, true);
+                    add_batch(id, dp.n_past + i + 1, seq_id, true);
                 }
                 std::memcpy(batch.embd + n_embd*(batch.n_tokens - 1), h_row, row_bytes);
             }
@@ -1180,8 +1285,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // evaluate the drafted tokens on the draft model
             ret = llama_decode(ctx_dft, batch);
             if (ret != 0) {
-                LOG_WRN("%s: llama_decode[%d] returned %d\n", __func__, i, ret);
-                break;
+                throw std::runtime_error("MTP draft decode failed at step " +
+                        std::to_string(i) + " with code " + std::to_string(ret));
             }
 
             ++i;
