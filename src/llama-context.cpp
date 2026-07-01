@@ -4127,6 +4127,37 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
     return ctx->memory_breakdown();
 }
 
+uint64_t llama_model_estimate_kv_cache_bytes_per_token(
+        const struct llama_model * model,
+        ggml_type type_k,
+        ggml_type type_v,
+        enum llama_flash_attn_type flash_attn_type) {
+    if (model == nullptr) {
+        return 0;
+    }
+
+    const auto & hparams = model->hparams;
+    const bool v_trans = flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    const bool is_mla = hparams.is_mla();
+
+    uint64_t bytes = 0;
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        if (!hparams.has_kv(il)) {
+            continue;
+        }
+
+        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+        const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+
+        bytes += ggml_row_size(type_k, n_embd_k_gqa);
+        if (!is_mla) {
+            bytes += ggml_row_size(type_v, n_embd_v_gqa);
+        }
+    }
+
+    return bytes;
+}
+
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
 }

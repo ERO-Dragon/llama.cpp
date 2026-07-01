@@ -90,6 +90,12 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+LLAMA_API uint64_t llama_model_estimate_kv_cache_bytes_per_token(
+        const struct llama_model * model,
+        ggml_type type_k,
+        ggml_type type_v,
+        enum llama_flash_attn_type flash_attn_type);
+
 // Set whether the context outputs nextn embeddings or not
 // If masked == true,  output the embeddings only for the tokens with batch.logits != 0
 // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
